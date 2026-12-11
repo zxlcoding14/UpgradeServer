@@ -1,0 +1,59 @@
+-- UpgradeServer schema (psql mirror).
+--
+-- NOTE: internal/store/schema.sql is the authoritative copy, embedded in the
+-- Go binary and applied automatically on boot. This file is a mirror for
+-- `psql -f` users and DBAs; keep the two in sync when the schema changes.
+
+CREATE TABLE IF NOT EXISTS releases (
+    id           BIGSERIAL PRIMARY KEY,
+    product      TEXT        NOT NULL,
+    channel      TEXT        NOT NULL,
+    arch         TEXT        NOT NULL,
+    version      TEXT        NOT NULL,
+    strategy     TEXT        NOT NULL,
+    url          TEXT        NOT NULL,
+    sha256       TEXT        NOT NULL DEFAULT '',
+    size         BIGINT      NOT NULL DEFAULT 0,
+    min_version  TEXT        NOT NULL DEFAULT '',
+    changelog_cn TEXT        NOT NULL DEFAULT '',
+    changelog_en TEXT        NOT NULL DEFAULT '',
+    notes_url    TEXT        NOT NULL DEFAULT '',
+    rollout      INT         NOT NULL DEFAULT 100,
+    active       BOOLEAN     NOT NULL DEFAULT TRUE,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (product, channel, arch, version)
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    device_id    TEXT        PRIMARY KEY,
+    product      TEXT        NOT NULL DEFAULT '',
+    channel      TEXT        NOT NULL DEFAULT '',
+    arch         TEXT        NOT NULL DEFAULT '',
+    last_version TEXT        NOT NULL DEFAULT '',
+    ip           TEXT        NOT NULL DEFAULT '',
+    user_agent   TEXT        NOT NULL DEFAULT '',
+    first_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id              BIGSERIAL PRIMARY KEY,
+    ts              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    device_id       TEXT        NOT NULL DEFAULT '',
+    product         TEXT        NOT NULL DEFAULT '',
+    channel         TEXT        NOT NULL DEFAULT '',
+    arch            TEXT        NOT NULL DEFAULT '',
+    kind            TEXT        NOT NULL,
+    current_version TEXT        NOT NULL DEFAULT '',
+    target_version  TEXT        NOT NULL DEFAULT '',
+    ip              TEXT        NOT NULL DEFAULT '',
+    user_agent      TEXT        NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS events_ts_idx       ON events (ts);
+CREATE INDEX IF NOT EXISTS events_device_idx   ON events (device_id);
+CREATE INDEX IF NOT EXISTS events_kind_ts_idx  ON events (kind, ts);
+CREATE INDEX IF NOT EXISTS releases_pc_idx     ON releases (product, channel, arch);
+
+CREATE UNIQUE INDEX IF NOT EXISTS events_installed_uniq
+    ON events (device_id, target_version) WHERE kind = 'installed';

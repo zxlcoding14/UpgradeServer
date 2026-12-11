@@ -1,0 +1,35 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: upgrade
+      POSTGRES_PASSWORD: upgrade
+      POSTGRES_DB: upgrade
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U upgrade -d upgrade"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      LISTEN_ADDR: ":8080"
+      STORE: postgres
+      DATABASE_URL: postgres://upgrade:upgrade@db:5432/upgrade?sslmode=disable
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}
+      ECDSA_KEY_FILE: /keys/dev-ecdsa.pem
+      ECDSA_KEY_ID: upgrade-signing-2026
+    volumes:
+      - ./keys:/keys:ro
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

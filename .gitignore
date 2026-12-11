@@ -1,0 +1,16 @@
+# Build artifacts
+/upgrade-server
+/upgrade-server.exe
+/bin/
+/dist/
+
+# Local env (real secrets) — .env.example is committed as template
+.env
+
+# Signing private keys are NEVER committed (see keys/README.md)
+keys/*.pem
+keys/pubkey-hex.txt
+
+# Data / logs
+*.log
+/data/

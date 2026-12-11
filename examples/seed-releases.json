@@ -1,0 +1,29 @@
+[
+  {
+    "product": "IDPhoto",
+    "channel": "stable",
+    "arch": "x64",
+    "version": "2.0.0.0",
+    "strategy": "force",
+    "url": "https://cdn.example.com/IDPhoto-setup-2.0.0.0.exe",
+    "sha256": "",
+    "size": 123456,
+    "min_version": "1.0.0.0",
+    "changelog_cn": "修复若干问题",
+    "changelog_en": "Various fixes",
+    "notes_url": "https://example.com/notes",
+    "rollout": 100,
+    "active": true
+  },
+  {
+    "product": "IDPhoto",
+    "channel": "stable",
+    "arch": "x86",
+    "version": "2.0.0.0",
+    "strategy": "prompt",
+    "url": "https://cdn.example.com/IDPhoto-setup-2.0.0.0-x86.exe",
+    "size": 123456,
+    "rollout": 100,
+    "active": true
+  }
+]
