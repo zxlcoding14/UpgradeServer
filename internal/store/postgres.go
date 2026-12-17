@@ -5,12 +5,15 @@ package store
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zxlcoding14/upgradeserver/internal/feedback"
+	"github.com/zxlcoding14/upgradeserver/internal/telemetry"
 	"github.com/zxlcoding14/upgradeserver/internal/upgrade"
 )
 
@@ -187,6 +190,222 @@ func (p *Postgres) RecentInstalls(ctx context.Context, limit int) ([]upgrade.Ins
 }
 
 func (p *Postgres) Close() { p.pool.Close() }
+
+// ---- telemetry -----------------------------------------------------------
+
+func (p *Postgres) InsertTrackEvents(ctx context.Context, evs []telemetry.Event) error {
+	if len(evs) == 0 {
+		return nil
+	}
+	for _, e := range evs {
+		props, err := json.Marshal(e.Props)
+		if err != nil {
+			props = []byte("{}")
+		}
+		if _, err := p.pool.Exec(ctx, `
+			INSERT INTO track_events(client, app_version, name, event_ts_ms, props, ip, user_agent, ts)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, now())`,
+			e.Client, e.AppVersion, e.Name, e.TS, string(props), e.IP, e.UserAgent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Postgres) TrackSummary(ctx context.Context) (telemetry.Summary, error) {
+	s := telemetry.Summary{ByName: map[string]int64{}, ByClient: map[string]int64{}}
+	if err := p.pool.QueryRow(ctx, `
+		SELECT count(*), count(*) FILTER (WHERE ts > now() - interval '24 hours')
+		FROM track_events`).
+		Scan(&s.Total, &s.Last24h); err != nil {
+		return s, err
+	}
+
+	rows, err := p.pool.Query(ctx, `SELECT name, count(*) FROM track_events GROUP BY name`)
+	if err != nil {
+		return s, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n string
+		var c int64
+		if err := rows.Scan(&n, &c); err != nil {
+			return s, err
+		}
+		s.ByName[n] = c
+	}
+	if err := rows.Err(); err != nil {
+		return s, err
+	}
+
+	rows2, err := p.pool.Query(ctx, `SELECT client, count(*) FROM track_events GROUP BY client`)
+	if err != nil {
+		return s, err
+	}
+	defer rows2.Close()
+	for rows2.Next() {
+		var c string
+		var n int64
+		if err := rows2.Scan(&c, &n); err != nil {
+			return s, err
+		}
+		s.ByClient[c] = n
+	}
+	return s, rows2.Err()
+}
+
+func (p *Postgres) RecentTrackEvents(ctx context.Context, limit int) ([]telemetry.Record, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT client, app_version, name, event_ts_ms, props, ip, ts
+		FROM track_events ORDER BY ts DESC, id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []telemetry.Record
+	for rows.Next() {
+		var r telemetry.Record
+		var props string
+		if err := rows.Scan(&r.Client, &r.AppVersion, &r.Name, &r.TS, &props, &r.IP, &r.Time); err != nil {
+			return nil, err
+		}
+		r.Props = map[string]string{}
+		_ = json.Unmarshal([]byte(props), &r.Props)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ---- feedback ------------------------------------------------------------
+
+const feedbackCols = `id, device_id, product, channel, arch, app_version, content,
+	contact_phone, contact_qq, contact_wechat, status, ip, user_agent, created_at`
+
+func (p *Postgres) InsertFeedback(ctx context.Context, f feedback.Feedback) (int64, error) {
+	var id int64
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO feedback(device_id, product, channel, arch, app_version, content,
+			contact_phone, contact_qq, contact_wechat, status, ip, user_agent, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+		RETURNING id`,
+		f.DeviceID, f.Product, f.Channel, f.Arch, f.AppVersion, f.Content,
+		f.ContactPhone, f.ContactQQ, f.ContactWechat, string(f.Status), f.IP, f.UserAgent).
+		Scan(&id)
+	return id, err
+}
+
+func (p *Postgres) AddFeedbackAttachment(ctx context.Context, a feedback.Attachment) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO feedback_attachments(feedback_id, kind, filename, mime, size, storage_key, sha256, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, now())`,
+		a.FeedbackID, string(a.Kind), a.Filename, a.Mime, a.Size, a.StorageKey, a.SHA256)
+	return err
+}
+
+func (p *Postgres) ListFeedback(ctx context.Context, q feedback.ListQuery) (feedback.ListResult, error) {
+	res := feedback.ListResult{}
+	if q.Limit <= 0 {
+		q.Limit = 50
+	}
+	limit := q.Limit + 1 // fetch one extra to detect HasMore
+
+	args := []any{limit}
+	where := ""
+	if q.Product != "" {
+		where += " AND product = $2"
+		args = append(args, q.Product)
+	}
+	if q.Status != "" {
+		where += fmt.Sprintf(" AND status = $%d", len(args)+1)
+		args = append(args, string(q.Status))
+	}
+	if q.Before > 0 {
+		where += fmt.Sprintf(" AND id < $%d", len(args)+1)
+		args = append(args, q.Before)
+	}
+
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+feedbackCols+` FROM feedback
+		WHERE 1=1`+where+`
+		ORDER BY id DESC LIMIT $1`, args...)
+	if err != nil {
+		return res, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var f feedback.Feedback
+		if err := scanFeedback(rows, &f); err != nil {
+			return res, err
+		}
+		res.Items = append(res.Items, f)
+	}
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+
+	if len(res.Items) > q.Limit {
+		res.HasMore = true
+		res.Items = res.Items[:q.Limit]
+	}
+	if len(res.Items) > 0 {
+		res.NextBefore = res.Items[len(res.Items)-1].ID
+	}
+	return res, nil
+}
+
+func (p *Postgres) GetFeedback(ctx context.Context, id int64) (feedback.Feedback, error) {
+	var f feedback.Feedback
+	row := p.pool.QueryRow(ctx, `SELECT `+feedbackCols+` FROM feedback WHERE id = $1`, id)
+	if err := scanFeedback(row, &f); err != nil {
+		return feedback.Feedback{}, err
+	}
+
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, feedback_id, kind, filename, mime, size, storage_key, sha256, created_at
+		FROM feedback_attachments WHERE feedback_id = $1 ORDER BY id`, id)
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a feedback.Attachment
+		var kind string
+		if err := rows.Scan(&a.ID, &a.FeedbackID, &kind, &a.Filename, &a.Mime, &a.Size, &a.StorageKey, &a.SHA256, &a.CreatedAt); err != nil {
+			return f, err
+		}
+		a.Kind = feedback.AttachmentKind(kind)
+		f.Attachments = append(f.Attachments, a)
+	}
+	return f, rows.Err()
+}
+
+func (p *Postgres) UpdateFeedbackStatus(ctx context.Context, id int64, status feedback.Status) error {
+	ct, err := p.pool.Exec(ctx, `UPDATE feedback SET status = $1 WHERE id = $2`, string(status), id)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return nil
+}
+
+type feedbackScanner interface{ Scan(dest ...any) error }
+
+func scanFeedback(s feedbackScanner, f *feedback.Feedback) error {
+	var status string
+	if err := s.Scan(&f.ID, &f.DeviceID, &f.Product, &f.Channel, &f.Arch, &f.AppVersion,
+		&f.Content, &f.ContactPhone, &f.ContactQQ, &f.ContactWechat, &status, &f.IP, &f.UserAgent, &f.CreatedAt); err != nil {
+		return err
+	}
+	f.Status = feedback.Status(status)
+	return nil
+}
 
 // splitStatements splits a SQL script on semicolons and drops full-line
 // comments, yielding one Exec-able statement per element.

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/zxlcoding14/upgradeserver/internal/config"
+	"github.com/zxlcoding14/upgradeserver/internal/filestore"
 	"github.com/zxlcoding14/upgradeserver/internal/httpapi"
+	"github.com/zxlcoding14/upgradeserver/internal/pii"
 	"github.com/zxlcoding14/upgradeserver/internal/store"
 	"github.com/zxlcoding14/upgradeserver/internal/upgrade"
 )
@@ -74,9 +76,32 @@ func main() {
 	x, y := signer.PublicHex()
 	log.Info("manifest signing enabled", "key_id", signer.KeyID(), "pubkey_x", x, "pubkey_y", y)
 
+	// Feedback attachments (disk backend) and contact-field encryption.
+	var files filestore.Store
+	if cfg.FeedbackStorageDir != "" {
+		files = filestore.NewDisk(cfg.FeedbackStorageDir)
+	}
+	piiCipher, err := pii.New(cfg.PIIKey)
+	if err != nil {
+		log.Error("init pii cipher", "err", err)
+		os.Exit(1)
+	}
+	if piiCipher != nil && piiCipher.Enabled() {
+		log.Info("feedback PII encryption enabled")
+	} else {
+		log.Warn("feedback PII encryption disabled (PII_KEY not set)")
+	}
+
+	handler := httpapi.NewWithOptions(st, signer, cfg.AdminToken, log, httpapi.Options{
+		Files:   files,
+		PII:     piiCipher,
+		MaxBody: cfg.FeedbackMaxBody,
+		MaxFile: cfg.FeedbackMaxFile,
+	})
+
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           httpapi.New(st, signer, cfg.AdminToken, log).Routes(),
+		Handler:           handler.Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}

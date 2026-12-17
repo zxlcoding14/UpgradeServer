@@ -25,11 +25,15 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}
       ECDSA_KEY_FILE: /keys/dev-ecdsa.pem
       ECDSA_KEY_ID: upgrade-signing-2026
+      FEEDBACK_STORAGE_DIR: /data/feedback
+      PII_KEY: ${PII_KEY:-}
     volumes:
       - ./keys:/keys:ro
+      - feedback-data:/data/feedback
     ports:
       - "8080:8080"
     restart: unless-stopped
 
 volumes:
   pgdata:
+  feedback-data:

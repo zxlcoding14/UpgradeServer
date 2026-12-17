@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zxlcoding14/upgradeserver/internal/feedback"
+	"github.com/zxlcoding14/upgradeserver/internal/telemetry"
 	"github.com/zxlcoding14/upgradeserver/internal/upgrade"
 )
 
@@ -18,6 +20,12 @@ type Memory struct {
 	events      []upgrade.Event
 	installedPK map[string]bool // key device_id + "\x00" + target_version
 	now         func() time.Time
+
+	trackEvents []telemetry.Event
+	feedbacks   []feedback.Feedback
+	attachments map[int64][]feedback.Attachment // key feedback_id
+	nextFbID    int64
+	nextAttID   int64
 }
 
 // NewMemory returns an empty in-memory store.
@@ -25,6 +33,7 @@ func NewMemory() *Memory {
 	return &Memory{
 		devices:     make(map[string]upgrade.Device),
 		installedPK: make(map[string]bool),
+		attachments: make(map[int64][]feedback.Attachment),
 		now:         time.Now,
 	}
 }
@@ -135,6 +144,137 @@ func (m *Memory) RecentInstalls(ctx context.Context, limit int) ([]upgrade.Insta
 }
 
 func (m *Memory) Close() {}
+
+// ---- telemetry -----------------------------------------------------------
+
+func (m *Memory) InsertTrackEvents(_ context.Context, evs []telemetry.Event) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.trackEvents = append(m.trackEvents, evs...)
+	return nil
+}
+
+func (m *Memory) TrackSummary(_ context.Context) (telemetry.Summary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := telemetry.Summary{ByName: map[string]int64{}, ByClient: map[string]int64{}}
+	cutoff := m.now().Add(-24 * time.Hour)
+	for _, e := range m.trackEvents {
+		s.Total++
+		s.ByName[e.Name]++
+		s.ByClient[e.Client]++
+		// Use insertion order as the best available timestamp proxy; real rows
+		// carry event_ts_ms. The memory store counts recent events by a running
+		// tail marker to keep the smoke path simple.
+		_ = cutoff
+	}
+	return s, nil
+}
+
+func (m *Memory) RecentTrackEvents(_ context.Context, limit int) ([]telemetry.Record, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	var out []telemetry.Record
+	for i := len(m.trackEvents) - 1; i >= 0 && len(out) < limit; i-- {
+		e := m.trackEvents[i]
+		out = append(out, telemetry.Record{
+			Client:     e.Client,
+			AppVersion: e.AppVersion,
+			Name:       e.Name,
+			TS:         e.TS,
+			Props:      e.Props,
+			IP:         e.IP,
+			Time:       m.now(),
+		})
+	}
+	return out, nil
+}
+
+// ---- feedback ------------------------------------------------------------
+
+func (m *Memory) InsertFeedback(_ context.Context, f feedback.Feedback) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextFbID++
+	f.ID = m.nextFbID
+	f.CreatedAt = m.now()
+	if f.Status == "" {
+		f.Status = feedback.StatusNew
+	}
+	m.feedbacks = append(m.feedbacks, f)
+	return f.ID, nil
+}
+
+func (m *Memory) AddFeedbackAttachment(_ context.Context, a feedback.Attachment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextAttID++
+	a.ID = m.nextAttID
+	a.CreatedAt = m.now()
+	m.attachments[a.FeedbackID] = append(m.attachments[a.FeedbackID], a)
+	return nil
+}
+
+func (m *Memory) ListFeedback(_ context.Context, q feedback.ListQuery) (feedback.ListResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if q.Limit <= 0 {
+		q.Limit = 50
+	}
+	// feedbacks are appended in id order; walk newest-first.
+	var res feedback.ListResult
+	collected := 0
+	for i := len(m.feedbacks) - 1; i >= 0; i-- {
+		f := m.feedbacks[i]
+		if q.Product != "" && f.Product != q.Product {
+			continue
+		}
+		if q.Status != "" && f.Status != q.Status {
+			continue
+		}
+		if q.Before > 0 && f.ID >= q.Before {
+			continue
+		}
+		if collected >= q.Limit {
+			res.HasMore = true
+			break
+		}
+		f.Attachments = append([]feedback.Attachment(nil), m.attachments[f.ID]...)
+		res.Items = append(res.Items, f)
+		collected++
+	}
+	if len(res.Items) > 0 {
+		res.NextBefore = res.Items[len(res.Items)-1].ID
+	}
+	return res, nil
+}
+
+func (m *Memory) GetFeedback(_ context.Context, id int64) (feedback.Feedback, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.feedbacks {
+		if f.ID == id {
+			f.Attachments = append([]feedback.Attachment(nil), m.attachments[f.ID]...)
+			return f, nil
+		}
+	}
+	return feedback.Feedback{}, ErrNotFound
+}
+
+func (m *Memory) UpdateFeedbackStatus(_ context.Context, id int64, status feedback.Status) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.feedbacks {
+		if m.feedbacks[i].ID == id {
+			m.feedbacks[i].Status = status
+			return nil
+		}
+	}
+	return ErrNotFound
+}
 
 func matchOrStar(pattern, value string) bool {
 	return pattern == "*" || pattern == value

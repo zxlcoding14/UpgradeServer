@@ -5,9 +5,15 @@ package store
 
 import (
 	"context"
+	"errors"
 
+	"github.com/zxlcoding14/upgradeserver/internal/feedback"
+	"github.com/zxlcoding14/upgradeserver/internal/telemetry"
 	"github.com/zxlcoding14/upgradeserver/internal/upgrade"
 )
+
+// ErrNotFound is returned by feedback lookups/updates when no row matches.
+var ErrNotFound = errors.New("store: not found")
 
 // Store is the persistence contract for the upgrade service.
 type Store interface {
@@ -33,6 +39,35 @@ type Store interface {
 	// RecentInstalls returns up to limit most-recent "installed" records
 	// (newest first).
 	RecentInstalls(ctx context.Context, limit int) ([]upgrade.InstallRecord, error)
+
+	// ---- telemetry -------------------------------------------------------
+
+	// InsertTrackEvents appends a batch of analytics events.
+	InsertTrackEvents(ctx context.Context, evs []telemetry.Event) error
+
+	// TrackSummary returns aggregate counters for the track endpoint.
+	TrackSummary(ctx context.Context) (telemetry.Summary, error)
+
+	// RecentTrackEvents returns up to limit most-recent track events
+	// (newest first).
+	RecentTrackEvents(ctx context.Context, limit int) ([]telemetry.Record, error)
+
+	// ---- feedback --------------------------------------------------------
+
+	// InsertFeedback stores one report and returns its new id.
+	InsertFeedback(ctx context.Context, f feedback.Feedback) (int64, error)
+
+	// AddFeedbackAttachment links an attachment's metadata to a report.
+	AddFeedbackAttachment(ctx context.Context, a feedback.Attachment) error
+
+	// ListFeedback returns one page of reports (descending created_at/id).
+	ListFeedback(ctx context.Context, q feedback.ListQuery) (feedback.ListResult, error)
+
+	// GetFeedback returns one report with its attachments (empty if missing).
+	GetFeedback(ctx context.Context, id int64) (feedback.Feedback, error)
+
+	// UpdateFeedbackStatus sets a report's status.
+	UpdateFeedbackStatus(ctx context.Context, id int64, status feedback.Status) error
 
 	Close()
 }

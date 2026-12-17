@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zxlcoding14/upgradeserver/internal/filestore"
+	"github.com/zxlcoding14/upgradeserver/internal/pii"
 	"github.com/zxlcoding14/upgradeserver/internal/store"
 	"github.com/zxlcoding14/upgradeserver/internal/upgrade"
 )
@@ -19,11 +21,39 @@ type Server struct {
 	signer     *upgrade.Signer
 	adminToken string
 	log        *slog.Logger
+	files      filestore.Store
+	pii        *pii.Cipher
+	maxBody    int64
+	maxFile    int64
+}
+
+// Options carries the optional dependencies beyond the core store/signer.
+type Options struct {
+	Files   filestore.Store // nil disables attachment upload (still lists metadata)
+	PII     *pii.Cipher     // nil disables contact-field encryption
+	MaxBody int64           // multipart cap for POST /feedback; 0 = default
+	MaxFile int64           // per-attachment cap; 0 = default
 }
 
 // New returns a Server. signer may be nil to serve unsigned manifests.
 func New(st store.Store, signer *upgrade.Signer, adminToken string, log *slog.Logger) *Server {
-	return &Server{store: st, signer: signer, adminToken: adminToken, log: log}
+	return NewWithOptions(st, signer, adminToken, log, Options{})
+}
+
+// NewWithOptions is New with the optional feedback/telemetry dependencies.
+func NewWithOptions(st store.Store, signer *upgrade.Signer, adminToken string, log *slog.Logger, opts Options) *Server {
+	maxBody := opts.MaxBody
+	if maxBody <= 0 {
+		maxBody = 25 << 20
+	}
+	maxFile := opts.MaxFile
+	if maxFile <= 0 {
+		maxFile = 20 << 20
+	}
+	return &Server{
+		store: st, signer: signer, adminToken: adminToken, log: log,
+		files: opts.Files, pii: opts.PII, maxBody: maxBody, maxFile: maxFile,
+	}
 }
 
 // Routes builds the mux with method routing and middleware.
@@ -33,6 +63,13 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /api/v1/manifest", s.handleManifest)
 	mux.HandleFunc("POST /api/v1/report", s.handleReport)
+	mux.HandleFunc("POST /api/v1/track", s.handleTrack)
+	mux.HandleFunc("POST /api/v1/feedback", s.handleFeedbackSubmit)
+	mux.HandleFunc("GET /api/v1/feedback", s.requireAdmin(s.handleFeedbackList))
+	mux.HandleFunc("GET /api/v1/feedback/{id}", s.requireAdmin(s.handleFeedbackGet))
+	mux.HandleFunc("PATCH /api/v1/feedback/{id}", s.requireAdmin(s.handleFeedbackStatus))
+	mux.HandleFunc("GET /api/v1/feedback/{id}/attachment/{n}", s.requireAdmin(s.handleFeedbackAttachment))
+	mux.HandleFunc("GET /api/v1/track/summary", s.requireAdmin(s.handleTrackSummary))
 	mux.HandleFunc("GET /api/v1/stats/summary", s.requireAdmin(s.handleStatsSummary))
 
 	return s.recover(s.logReq(mux))
